@@ -1,0 +1,10 @@
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: score-proofreader:latest
+    container_name: score-proofreader
+    ports:
+      - "8080:80"
+    restart: unless-stopped
