@@ -19,15 +19,16 @@ import {
   toggleVerified,
   validateInput,
 } from './domain';
+import {
+  UndoEntry,
+  accidentalUndoEntry,
+  applyUndoEntry,
+} from './history';
 
 const NAMES: NoteName[] = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
 const STORAGE_KEY = 'score-proofreader-v1';
 
-interface UiSnapshot {
-  state: AppState;
-  selectedId: string | null;
-  message: { kind: 'info' | 'error' | 'success'; text: string } | null;
-}
+type Message = { kind: 'info' | 'error' | 'success'; text: string };
 
 const SAMPLE: NoteInput[] = [
   { measure: 1, name: 'C', octave: 4, accidental: 'sharp', continuation: false },
@@ -39,48 +40,240 @@ const SAMPLE: NoteInput[] = [
   { measure: 2, name: 'G', octave: 4, accidental: null, continuation: false },
 ];
 
-function loadInitial(): UiSnapshot {
+/**
+ * 读回浏览器里已保存的谱。旧版直接写入 {notes, verified}，
+ * 这里逐字段校验并补默认值，损坏的条目跳过，保证旧谱仍可继续校订。
+ */
+function sanitizeStored(raw: unknown): AppState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const data = raw as { notes?: unknown; verified?: unknown };
+  if (!Array.isArray(data.notes)) return null;
+
+  const names = new Set<string>(NAMES);
+  const notes: Note[] = [];
+  const ids = new Set<string>();
+  for (const item of data.notes) {
+    if (!item || typeof item !== 'object') continue;
+    const source = item as Record<string, unknown>;
+    if (typeof source.name !== 'string' || !names.has(source.name)) continue;
+    const measure = Number(source.measure);
+    const octave = Number(source.octave);
+    if (!Number.isInteger(measure) || measure < 1) continue;
+    if (!Number.isInteger(octave) || octave < 0 || octave > 9) continue;
+
+    const rawAccidental = source.accidental;
+    const accidental: Accidental | null =
+      rawAccidental === 'sharp' || rawAccidental === 'flat' || rawAccidental === 'natural'
+        ? rawAccidental
+        : null;
+    const continuation = source.continuation === true;
+
+    let id = typeof source.id === 'string' && source.id ? source.id : '';
+    if (!id || ids.has(id)) {
+      id = `n${notes.length + 1}-${Math.random().toString(36).slice(2, 8)}`;
+    }
+    ids.add(id);
+    notes.push({
+      id,
+      measure,
+      name: source.name as NoteName,
+      octave,
+      accidental: continuation ? null : accidental,
+      continuation,
+    });
+  }
+
+  const verified: Record<string, boolean> = {};
+  if (data.verified && typeof data.verified === 'object') {
+    for (const [id, value] of Object.entries(data.verified)) {
+      if (value === true && ids.has(id)) verified[id] = true;
+    }
+  }
+  return { notes, verified };
+}
+
+function loadInitial(): AppState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as AppState;
-      if (Array.isArray(parsed.notes)) {
-        return { state: parsed, selectedId: null, message: null };
-      }
+      const state = sanitizeStored(JSON.parse(raw));
+      if (state) return state;
     }
   } catch {
     // 存储损坏时退回空谱。
   }
-  return { state: { notes: [], verified: {} }, selectedId: null, message: null };
+  return { notes: [], verified: {} };
+}
+
+interface CommitOptions {
+  entry?: UndoEntry;
+  selectedId?: string | null;
+  message?: Message | null;
+  keepHistory?: boolean;
+}
+
+/** 不依赖 DOM 的校订核心：改号、撤销与持久化共用同一份状态与撤销栈。 */
+export interface ScoreController {
+  getState(): AppState;
+  getSelectedId(): string | null;
+  getMessage(): Message | null;
+  getHistorySize(): number;
+  select(noteId: string | null): void;
+  addNote(input: NoteInput): { ok: boolean; errors: string[] };
+  removeLast(): void;
+  clear(): void;
+  loadSample(): void;
+  editAccidental(noteId: string, accidental: Accidental | null): EditOutcome;
+  toggleVerified(noteId: string): void;
+  undo(): boolean;
+  /** 撤销栈（只含实际改动），便于测试与计量。 */
+  getHistory(): readonly UndoEntry[];
+}
+
+export function createController(
+  initial: AppState,
+  options: { persist?: (state: AppState) => void } = {},
+): ScoreController {
+  // 撤销栈只保存每步的实际改动（见 history.ts），不再保存整份谱面快照。
+  let history: UndoEntry[] = [];
+  let current: AppState = initial;
+  let selectedId: string | null = null;
+  let message: Message | null = null;
+  const notify = options.persist ?? (() => {});
+
+  const commit = (next: AppState, opts: CommitOptions = {}) => {
+    if (opts.keepHistory === false) history = [];
+    if (opts.entry) history.push(opts.entry);
+    current = next;
+    if (opts.selectedId !== undefined) selectedId = opts.selectedId;
+    if (opts.message !== undefined) message = opts.message;
+    notify(current);
+  };
+
+  return {
+    getState: () => current,
+    getSelectedId: () => selectedId,
+    getMessage: () => message,
+    getHistorySize: () => history.length,
+    getHistory: () => history,
+
+    select(noteId) {
+      commit(current, { selectedId: noteId, message: null });
+    },
+
+    addNote(input) {
+      const validation = validateInput(input, current.notes);
+      if (!validation.valid) return { ok: false, errors: validation.errors };
+      const index = current.notes.length;
+      const next = appendNote(current, input);
+      const noteId = next.notes[index].id;
+      commit(next, { entry: { kind: 'append', index, noteId }, message: null });
+      return { ok: true, errors: [] };
+    },
+
+    removeLast() {
+      if (current.notes.length === 0) return;
+      const index = current.notes.length - 1;
+      const removed = current.notes[index];
+      const next = removeLastNote(current);
+      const nextSelected =
+        selectedId && !next.notes.some((n) => n.id === selectedId) ? null : selectedId;
+      commit(next, {
+        entry: {
+          kind: 'remove-last',
+          index,
+          note: { ...removed },
+          verified: !!current.verified[removed.id],
+        },
+        selectedId: nextSelected,
+        message: null,
+      });
+    },
+
+    clear() {
+      commit({ notes: [], verified: {} }, { keepHistory: false, selectedId: null, message: null });
+    },
+
+    loadSample() {
+      commit(replaceScore(SAMPLE), {
+        keepHistory: false,
+        selectedId: null,
+        message: { kind: 'info', text: '已载入示例谱。' },
+      });
+    },
+
+    editAccidental(noteId, accidental) {
+      const outcome = applyAccidentalEdit(current, noteId, accidental);
+      if (!outcome.ok) {
+        // 被已校定保护拦下的改动不入撤销栈，撤销一步直接回到上一次成功编辑。
+        message = {
+          kind: 'error',
+          text: `${outcome.message ?? '改动被阻止。'}${formatConflicts(outcome)}`,
+        };
+        notify(current);
+        return outcome;
+      }
+      const entry = accidentalUndoEntry(current.notes, outcome.state.notes);
+      if (!entry) {
+        // 谱面没有实际变化（如重复施加同一记号）时不占撤销步。
+        commit(outcome.state, { message: { kind: 'success', text: outcome.message ?? '已更新。' } });
+        return outcome;
+      }
+      commit(outcome.state, {
+        entry,
+        message: { kind: 'success', text: outcome.message ?? '已更新。' },
+      });
+      return outcome;
+    },
+
+    toggleVerified(noteId) {
+      const before = !!current.verified[noteId];
+      const next = toggleVerified(current, noteId);
+      commit(next, {
+        entry: { kind: 'verify', noteId, before },
+        message: {
+          kind: 'info',
+          text: next.verified[noteId] ? '已标为已校定。' : '已取消校定标记。',
+        },
+      });
+    },
+
+    undo() {
+      const entry = history.pop();
+      if (!entry) return false;
+      current = applyUndoEntry(current, entry);
+      if (selectedId && !current.notes.some((note) => note.id === selectedId)) {
+        selectedId = null;
+      }
+      message = null;
+      notify(current);
+      return true;
+    },
+
+  };
+}
+
+function formatConflicts(outcome: EditOutcome): string {
+  if (!outcome.conflicts || outcome.conflicts.length === 0) return '';
+  const detail = outcome.conflicts
+    .map((c) => {
+      const what = c.reason === 'pitch' ? '音高' : '记号';
+      return `${c.label}（${what} ${c.before}→${c.after}）`;
+    })
+    .join('；');
+  return ` 受影响的已校定音：${detail}。`;
 }
 
 export function mountApp(root: HTMLElement): void {
-  let history: UiSnapshot[] = [];
-  let current: UiSnapshot = loadInitial();
-
-  const persist = () => {
+  const persist = (state: AppState) => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(current.state));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
       // 隐私模式等场景忽略持久化失败。
     }
   };
 
-  const commit = (next: UiSnapshot, pushHistory = true) => {
-    if (pushHistory) history.push(current);
-    current = next;
-    persist();
-    render();
-  };
-
-  const undo = () => {
-    const prev = history.pop();
-    if (prev) {
-      current = prev;
-      persist();
-      render();
-    }
-  };
+  const controller = createController(loadInitial(), { persist });
 
   // ---------- 表单状态 ----------
   const form = {
@@ -93,7 +286,9 @@ export function mountApp(root: HTMLElement): void {
 
   // ---------- 渲染 ----------
   function render(): void {
-    const { state, selectedId, message } = current;
+    const state = controller.getState();
+    const selectedId = controller.getSelectedId();
+    const message = controller.getMessage();
     const analysis = analyzeNotes(state.notes);
     const rootOf = buildTieChains(state.notes);
     const selectedChainRoot = selectedId ? rootOf.get(selectedId) ?? null : null;
@@ -139,7 +334,7 @@ export function mountApp(root: HTMLElement): void {
           <button id="btn-sample" type="button">载入示例谱</button>
           <button id="btn-remove-last" type="button" ${state.notes.length === 0 ? 'disabled' : ''}>删除最后一个音</button>
           <button id="btn-clear" type="button" ${state.notes.length === 0 ? 'disabled' : ''}>清空整谱</button>
-          <button id="btn-undo" type="button" ${history.length === 0 ? 'disabled' : ''}>撤销上一步</button>
+          <button id="btn-undo" type="button" ${controller.getHistorySize() === 0 ? 'disabled' : ''}>撤销上一步</button>
         </div>
       </section>
 
@@ -164,7 +359,7 @@ export function mountApp(root: HTMLElement): void {
     state: AppState,
     analysis: Map<string, NoteAnalysis>,
     rootOf: Map<string, string>,
-    selectedId: string | null,
+    activeId: string | null,
     selectedChainRoot: string | null,
   ): string {
     const measures = new Map<number, Note[]>();
@@ -187,7 +382,7 @@ export function mountApp(root: HTMLElement): void {
                   const a = analysis.get(note.id)!;
                   const chainRoot = rootOf.get(note.id) ?? note.id;
                   const inSelectedChain = chainRoot === selectedChainRoot;
-                  const isSelected = note.id === selectedId;
+                  const isSelected = note.id === activeId;
                   const verified = !!state.verified[note.id];
                   const classes = ['note-card'];
                   if (isSelected) classes.push('selected');
@@ -228,11 +423,11 @@ export function mountApp(root: HTMLElement): void {
     }
   }
 
-  function renderInspector(state: AppState, analysis: Map<string, NoteAnalysis>, selectedId: string): string {
-    const note = state.notes.find((n) => n.id === selectedId);
+  function renderInspector(state: AppState, analysis: Map<string, NoteAnalysis>, activeId: string): string {
+    const note = state.notes.find((n) => n.id === activeId);
     if (!note) return '';
-    const a = analysis.get(selectedId)!;
-    const verified = !!state.verified[selectedId];
+    const a = analysis.get(activeId)!;
+    const verified = !!state.verified[activeId];
     return `
       <section class="panel inspector">
         <h2>校订选中音</h2>
@@ -285,86 +480,61 @@ export function mountApp(root: HTMLElement): void {
         accidental: form.continuation ? null : form.accidental,
         continuation: form.continuation,
       };
-      const validation = validateInput(input, current.state.notes);
+      const result = controller.addNote(input);
       const errorsBox = root.querySelector<HTMLElement>('#form-errors');
-      if (!validation.valid) {
+      if (!result.ok) {
         if (errorsBox) {
           errorsBox.hidden = false;
-          errorsBox.textContent = validation.errors.join('；');
+          errorsBox.textContent = result.errors.join('；');
         }
         return;
       }
       if (errorsBox) errorsBox.hidden = true;
-      const next = appendNote(current.state, input);
-      commit({ state: next, selectedId: current.selectedId, message: null });
+      render();
     });
 
     root.querySelector('#btn-sample')?.addEventListener('click', () => {
-      history = [];
-      commit({ state: replaceScore(SAMPLE), selectedId: null, message: { kind: 'info', text: '已载入示例谱。' } }, false);
+      controller.loadSample();
+      render();
     });
 
     root.querySelector('#btn-remove-last')?.addEventListener('click', () => {
-      const next = removeLastNote(current.state);
-      const selectedId = current.selectedId && !next.notes.some((n) => n.id === current.selectedId)
-        ? null
-        : current.selectedId;
-      commit({ state: next, selectedId, message: null });
+      controller.removeLast();
+      render();
     });
 
     root.querySelector('#btn-clear')?.addEventListener('click', () => {
-      history = [];
-      commit({ state: { notes: [], verified: {} }, selectedId: null, message: null }, false);
+      controller.clear();
+      render();
     });
 
-    root.querySelector('#btn-undo')?.addEventListener('click', undo);
+    root.querySelector('#btn-undo')?.addEventListener('click', () => {
+      controller.undo();
+      render();
+    });
 
     root.querySelectorAll<HTMLButtonElement>('.note-card').forEach((card) => {
       card.addEventListener('click', () => {
-        const id = card.dataset.id!;
-        commit({ ...current, selectedId: id, message: null }, false);
+        controller.select(card.dataset.id!);
+        render();
       });
     });
 
     root.querySelectorAll<HTMLButtonElement>('[data-edit]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        if (!current.selectedId) return;
+        const selectedId = controller.getSelectedId();
+        if (!selectedId) return;
         const action = btn.dataset.edit!;
         if (action === 'verify') {
-          const next = toggleVerified(current.state, current.selectedId);
-          const verified = !!next.verified[current.selectedId];
-          commit({
-            state: next,
-            selectedId: current.selectedId,
-            message: { kind: 'info', text: verified ? '已标为已校定。' : '已取消校定标记。' },
-          });
-          return;
+          controller.toggleVerified(selectedId);
+        } else {
+          const accidental: Accidental | null =
+            action === 'clear' ? null : (action as Accidental);
+          controller.editAccidental(selectedId, accidental);
         }
-        const accidental: Accidental | null =
-          action === 'clear' ? null : (action as Accidental);
-        const outcome: EditOutcome = applyAccidentalEdit(current.state, current.selectedId, accidental);
-        if (!outcome.ok) {
-          commit({
-            ...current,
-            message: { kind: 'error', text: `${outcome.message ?? '改动被阻止。'}${formatConflicts(outcome)}` },
-          }, false);
-          return;
-        }
-        commit({
-          state: outcome.state,
-          selectedId: current.selectedId,
-          message: { kind: 'success', text: outcome.message ?? '已更新。' },
-        });
+        render();
       });
     });
-  }
-
-  function formatConflicts(outcome: EditOutcome): string {
-    if (!outcome.conflicts || outcome.conflicts.length === 0) return '';
-    const detail = outcome.conflicts
-      .map((c) => `${c.label}（${c.reason === 'pitch' ? `音高 ${c.before}→${c.after}` : `记号 ${c.before}→${c.after}`}）`)
-      .join('；');
-    return ` 受影响的已校定音：${detail}。`;
   }
 
   function escapeHtml(text: string): string {

@@ -245,17 +245,17 @@ describe('已校定保护', () => {
       { measure: 1, name: 'F', octave: 4, accidental: null, continuation: false },
     ]);
     const fSharp = naturalMidi('F', 4) + 1;
-    // 未校定时：后两个音都补升号，音高保持升 F。
+    // 未校定时：第二个音补升号，第三个音可沿用第二个音写下的升号（能不写就不写）。
     const free = applyAccidentalEdit(state, state.notes[0].id, 'natural');
     expect(free.ok).toBe(true);
-    expect(written(free.state)).toEqual(['natural', 'sharp', 'sharp']);
+    expect(written(free.state)).toEqual(['natural', 'sharp', null]);
     expect(pitches(free.state)).toEqual([naturalMidi('F', 4), fSharp, fSharp]);
 
-    // 第三个音标校定后再做同样改动：补号会改其记号，整次阻止、原谱保留。
-    const verified = { [state.notes[2].id]: true };
+    // 第二个音标校定后再做同样改动：补号会改其记号，整次阻止、原谱保留。
+    const verified = { [state.notes[1].id]: true };
     const blocked = applyAccidentalEdit({ ...state, verified }, state.notes[0].id, 'natural');
     expect(blocked.ok).toBe(false);
-    expect(blocked.conflicts?.map((c) => c.noteId)).toEqual([state.notes[2].id]);
+    expect(blocked.conflicts?.map((c) => c.noteId)).toEqual([state.notes[1].id]);
     expect(written(blocked.state)).toEqual(['sharp', null, null]);
   });
 

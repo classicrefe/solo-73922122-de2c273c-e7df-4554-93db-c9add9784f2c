@@ -203,20 +203,31 @@ function chooseWritten(
   isChainRoot: boolean,
   forceMark: boolean,
 ): Accidental | null {
+  if (isChainRoot) {
+    // 起音是本次编辑的目标：显式升/降/还原一定落号（还原写 ♮）；
+    // 清除记号时，只有会破坏沿用才补还原号，否则留空。
+    if (offset === 1) return 'sharp';
+    if (offset === -1) return 'flat';
+    if (forceMark) return 'natural';
+    return carried !== null && carried.semitone !== 0 ? 'natural' : null;
+  }
+
+  // 串外音：若“不写号、仅靠小节沿用”就能读出目标音高，
+  // 且原记号本身不会读出别的音高，则保留原写法。
+  // 这样改号只影响本串与必要的补号音，不会把别处靠沿用读取的音卡逐个改成显式记号。
+  const unmarkedOffset = carried?.semitone ?? 0;
+  if (unmarkedOffset === offset) {
+    if (previousWritten === null || SEMITONE[previousWritten] === offset) {
+      return previousWritten;
+    }
+  }
+
   if (offset === 1) return 'sharp';
   if (offset === -1) return 'flat';
   // offset === 0：还原/本音。
-  if (isChainRoot && forceMark) {
-    // 显式还原：起音必须写下 ♮。
-    return 'natural';
-  }
   // 目标即本音，且没有冲突沿用：不写记号。
   if (carried === null || carried.semitone === 0) {
     return null;
-  }
-  // 小节沿用已经能读出目标音高：不必补号，保留原写法。
-  if (carried.semitone === offset) {
-    return previousWritten;
   }
   // 有冲突沿用又要回本音：补还原号。
   return 'natural';
@@ -264,6 +275,8 @@ export function applyAccidentalEdit(
   }
 
   // 顺序重写谱面：串外音只在“需要时”补号/改号，优先沿用小节记号。
+  // 先按原谱算出每个非接续音“本应写下”的记号，再与原有记号比较：
+  // 没变的音卡直接复用原对象，只有实际改动的音才生成新对象。
   const proposedNotes: Note[] = [];
   const measureCarry = new Map<string, { semitone: number; fromId: string }>();
 
@@ -272,9 +285,9 @@ export function applyAccidentalEdit(
     const key = `${n.measure}:${slotKey(n)}`;
     const target = targetPitch.get(n.id)!;
 
-    // 接续音永远不写记号。
+    // 接续音永远不写记号；原谱已是 null 时复用原对象。
     if (n.continuation) {
-      proposedNotes.push({ ...n, accidental: null });
+      proposedNotes.push(n.accidental === null ? n : { ...n, accidental: null });
       continue;
     }
 
@@ -290,10 +303,12 @@ export function applyAccidentalEdit(
     if (written) {
       measureCarry.set(key, { semitone: effective - natural, fromId: n.id });
     }
-    proposedNotes.push({ ...n, accidental: written });
+    // 记号没变的音卡保留原对象，不产生额外撤销/渲染负担。
+    proposedNotes.push(written === n.accidental ? n : { ...n, accidental: written });
   }
 
   const afterAnalysis = analyzeNotes(proposedNotes);
+  const proposedById = new Map(proposedNotes.map((n) => [n.id, n]));
 
   // 已校定保护：音高或记号任一变化即阻止，原谱保留。
   const conflicts: NoteConflict[] = [];
@@ -301,7 +316,7 @@ export function applyAccidentalEdit(
     if (!prev.verified[n.id]) continue;
     const a = beforeAnalysis.get(n.id)!;
     const b = afterAnalysis.get(n.id)!;
-    const newWritten = proposedNotes.find((x) => x.id === n.id)!.accidental;
+    const newWritten = proposedById.get(n.id)!.accidental;
     if (b.effectivePitch !== a.effectivePitch) {
       conflicts.push({
         noteId: n.id,
@@ -335,7 +350,7 @@ export function applyAccidentalEdit(
   const changed: string[] = [];
   const adjusted: string[] = [];
   for (const n of prev.notes) {
-    const nw = proposedNotes.find((x) => x.id === n.id)!;
+    const nw = proposedById.get(n.id)!;
     if (nw.accidental !== n.accidental) {
       (chainIds.has(n.id) ? changed : adjusted).push(n.id);
     }
